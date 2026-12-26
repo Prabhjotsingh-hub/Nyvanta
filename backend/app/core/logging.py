@@ -1,4 +1,4 @@
-"""Structured JSON logging with automatic sensitive-field redaction."""
+"""Structured JSON logging with recursive sensitive-field redaction."""
 
 import logging
 import sys
@@ -14,12 +14,22 @@ SENSITIVE_KEYS = frozenset(
         "cookie",
         "set-cookie",
         "password",
+        "current_password",
+        "new_password",
         "password_hash",
         "token",
+        "auth_token",
+        "token_hash",
         "access_token",
         "refresh_token",
+        "raw_refresh_token",
+        "csrf_token",
+        "x-csrf-token",
+        "x_csrf_token",
+        "jwt_secret_key",
         "api_key",
         "secret",
+        "client_secret",
         "database_url",
         "database_sync_url",
         "redis_url",
@@ -28,16 +38,45 @@ SENSITIVE_KEYS = frozenset(
     }
 )
 
+MAX_REDACTION_DEPTH = 16
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Return True if a mapping key names a credential, token, or secret."""
+    normalized = key.strip().lower()
+    return normalized in SENSITIVE_KEYS
+
+
+def redact_value(value: Any, _depth: int = 0) -> Any:
+    """Recursively scrub secret-bearing keys across dicts, lists, and tuples."""
+    if _depth >= MAX_REDACTION_DEPTH:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        cleaned: dict[Any, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and is_sensitive_key(key):
+                cleaned[key] = REDACTED_VALUE
+            else:
+                cleaned[key] = redact_value(item, _depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [redact_value(item, _depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(item, _depth + 1) for item in value)
+    return value
+
 
 def redact_sensitive_fields(
     logger: Any,
     method_name: str,
     event_dict: MutableMapping[str, Any],
 ) -> MutableMapping[str, Any]:
-    """Scrub secret-bearing keys before log emission."""
+    """Scrub secret-bearing keys recursively before structlog emission."""
     for key in list(event_dict.keys()):
-        if key.lower() in SENSITIVE_KEYS:
+        if isinstance(key, str) and is_sensitive_key(key):
             event_dict[key] = REDACTED_VALUE
+        else:
+            event_dict[key] = redact_value(event_dict[key], 1)
     return event_dict
 
 

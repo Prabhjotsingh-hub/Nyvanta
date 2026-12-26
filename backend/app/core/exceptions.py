@@ -79,8 +79,14 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=exc.status_code,
             path=request.url.path,
         )
+        headers: dict[str, str] = {}
+        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            retry_after = exc.details.get("retry_after_seconds")
+            if retry_after is not None:
+                headers["Retry-After"] = str(retry_after)
         return JSONResponse(
             status_code=exc.status_code,
+            headers=headers,
             content=_build_error_payload(
                 code=exc.code,
                 message=exc.message,

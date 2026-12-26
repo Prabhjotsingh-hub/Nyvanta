@@ -1,5 +1,6 @@
 """NYVANTA FastAPI application entrypoint."""
 
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -9,7 +10,7 @@ import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import health, system
+from app.api.routes import admin, auth, health, system, users
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
@@ -17,6 +18,7 @@ from app.infrastructure.database import dispose_db, init_db
 from app.infrastructure.redis import close_redis, init_redis
 
 logger = get_logger(__name__)
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 @asynccontextmanager
@@ -54,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
         docs_url="/docs" if cfg.app_env != "production" else None,
         redoc_url="/redoc" if cfg.app_env != "production" else None,
+        openapi_url="/openapi.json" if cfg.app_env != "production" else None,
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -63,7 +66,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=cfg.cors_allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Request-ID",
+            "X-CSRF-Token",
+            "Idempotency-Key",
+        ],
         expose_headers=["X-Request-ID"],
     )
 
@@ -72,7 +81,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        request_id = request.headers.get("X-Request-ID") or f"req_{uuid.uuid4().hex}"
+        incoming_rid = request.headers.get("X-Request-ID", "").strip()
+        if incoming_rid and _REQUEST_ID_PATTERN.match(incoming_rid):
+            request_id = incoming_rid
+        else:
+            request_id = f"req_{uuid.uuid4().hex}"
         request.state.request_id = request_id
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
@@ -82,6 +95,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
 
         response.headers["X-Request-ID"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if (
+            request.url.path.startswith(f"{cfg.api_v1_prefix}/auth")
+            or request.url.path.startswith(f"{cfg.api_v1_prefix}/admin")
+            or request.url.path == f"{cfg.api_v1_prefix}/users/me"
+        ):
+            response.headers["Cache-Control"] = "no-store"
         logger.info(
             "http_request",
             method=request.method,
@@ -98,6 +120,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Versioned API routes
     app.include_router(system.router, prefix=cfg.api_v1_prefix)
+    app.include_router(auth.router, prefix=cfg.api_v1_prefix)
+    app.include_router(users.router, prefix=cfg.api_v1_prefix)
+    app.include_router(admin.router, prefix=cfg.api_v1_prefix)
 
     return app
 
